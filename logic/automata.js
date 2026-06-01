@@ -46,24 +46,23 @@ export const TRANSITIONS = {
     q5: { 0: null, 1: 'q0' },
 }
 
-//Esta es la función principal de transición 
-//Acá se recibe el estadoa ctual y el símbolo, en este caso 1 o  0
-// Devuelve el siguiente estado o null si no hay alguna transición definida 
-
-export function transition(currenState, Symbol){
-    const stateTransitions = TRANSITIONS[currenState];
-    if(!stateTransitions) return null;
+// FIX BUG 1: El parámetro se llamaba "Symbol" (mayúscula) pero dentro
+// de la función se usaba "symbol" (minúscula) → siempre retornaba null
+// y el autómata nunca avanzaba de estado. Ahora ambos son minúscula.
+export function transition(currentState, symbol) {
+    const stateTransitions = TRANSITIONS[currentState];
+    if (!stateTransitions) return null;
     return stateTransitions[symbol] ?? null;
 }
 
 //estado inicial del autómata 
 export const INITIAL_STATE = 'q0';
 
-//ESTAOD DE ACEPTACIÓN 
-//Se hace con un array porque podrían haber más de uno en otros automátas 
+//ESTADO DE ACEPTACIÓN 
+//Se hace con un array porque podrían haber más de uno en otros autómatas 
 export const ACCEPT_STATES = ['q2'];
 
-//Esta es la funcion que si dice si el estado actuqal es el de aceptación 
-export function isAccepted(state){
+//Esta es la función que dice si el estado actual es el de aceptación 
+export function isAccepted(state) {
     return ACCEPT_STATES.includes(state);
 }
