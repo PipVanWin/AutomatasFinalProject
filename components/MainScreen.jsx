@@ -36,19 +36,37 @@ export default function MainScreen() {
     const onMessage = (msg) => {
       switch (msg) {
         case ESP_MESSAGES.OBJECT_DETECTED:
-          setEspStatus('Objeto detectado en sensor'); break;
+          setEspStatus('Objeto detectado en sensor'); 
+          break;
         case ESP_MESSAGES.OBJECT_ENTERED:
-          setEspStatus('Objeto dentro de la cámara'); break;
+          setEspStatus('Objeto dentro de la cámara'); 
+          break;
         case ESP_MESSAGES.LED_DONE:
-          setEspStatus('Ciclo LED completado'); break;
+          setEspStatus('Ciclo LED completado'); 
+          break;
         case ESP_MESSAGES.FAN_DONE:
-          setEspStatus('Ciclo ventilador completado'); break;
+          setEspStatus('Ciclo ventilador completado'); 
+          break;
         case ESP_MESSAGES.OBJECT_EXTRACTED:
-          setEspStatus('Objeto extraído ✓'); break;
+          setEspStatus('Objeto extraído ✓'); 
+          break;
         case ESP_MESSAGES.HARDWARE_ERROR:
           setEspStatus('Error de hardware ⚠');
           handleInput(0);
           break;
+        case 'NFC_OK':
+          setEspStatus('Tarjeta NFC autorizada');
+          handleInput(1);
+          break;
+        case 'NFC_WRONG':
+          setEspStatus('Tarejta NFC inválida');
+          handleInput(0);
+          break;
+        case 'NFC_FAIL':
+          setEspStatus('Bloqueado por 3 fallos NFC');
+          handleInput(0);
+          break;
+
         default:
           setEspStatus(msg);
       }
