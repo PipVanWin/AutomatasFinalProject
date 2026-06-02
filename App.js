@@ -4,17 +4,26 @@ import MainScreen  from './components/MainScreen';
 
 export default function App() {
   const [isAuthenticated, setIsAuthenticated] = useState(false);
+  // Guardamos la IP para que no tenga que escribirla de nuevo al volver al login
+  const [savedIp, setSavedIp] = useState('192.168.1.100');
 
   if (!isAuthenticated) {
     return (
       <LoginScreen
-        // FIX: antes solo ponía isAuthenticated=true y montaba MainScreen sin contexto.
-        // Ahora le pasamos patternAuthenticated=true para que MainScreen sepa que
-        // debe arrancar en q1 y enviar AUTH_OK al ESP32 inmediatamente.
         onLoginSuccess={() => setIsAuthenticated(true)}
       />
     );
   }
 
-  return <MainScreen patternAuthenticated={true} />;
+  return (
+    <MainScreen
+      patternAuthenticated={true}
+      initialIp={savedIp}
+      // Al desconectar sesión: guarda la IP y vuelve al login
+      onSessionEnd={(ip) => {
+        if (ip) setSavedIp(ip);
+        setIsAuthenticated(false);
+      }}
+    />
+  );
 }

@@ -1,68 +1,68 @@
-//En este archivo se define la lógica del automata 
-//Se separa acá para que sea independiente de la interfaz visual 
+// automata.js — Lógica del autómata de autenticación y control de ciclos
 
-
-//DESCRICPCIÓN!!
-//Esto lo usará la pantalla para mostrar texto explicativo al usuario 
 export const STATE_INFO = {
-    q0: {
+  q0: {
     label: 'Bloqueado',
-    description: 'Esperando patrón de acceso',
-    color: '#888780',       // gris — sistema inactivo
+    description: 'Esperando inicio de sesión',
+    color: '#888780',
   },
   q1: {
     label: 'Patrón aceptado',
     description: 'Esperando tarjeta NFC',
-    color: '#185FA5',       // azul — en proceso
+    color: '#185FA5',
   },
   q2: {
     label: 'Acceso concedido',
-    description: 'Autenticación completa',
-    color: '#1D9E75',       // verde — éxito, estado de aceptación
+    description: 'Autenticación completa — listo para recibir objeto',
+    color: '#1D9E75',
   },
   q3: {
-    label: 'Sesión activa',
-    description: 'Operación en curso',
-    color: '#185FA5',       // azul — operando
+    label: 'Proceso en curso',
+    description: 'Cámara de secado operando',
+    color: '#185FA5',
   },
   q4: {
     label: 'Error de sesión',
     description: 'Se requiere reinicio',
-    color: '#E24B4A',       // rojo — error
+    color: '#E24B4A',
   },
   q5: {
-    label: 'Sesión cerrada',
-    description: 'Logout completado',
-    color: '#888780',       // gris — inactivo de nuevo
+    label: 'Ciclo completado',
+    description: 'Proceso terminado correctamente',
+    color: '#1D9E75',
   },
-}
+  q6: {
+    label: 'Esperando NFC',
+    description: 'Acerca la tarjeta para iniciar nuevo ciclo',
+    color: '#185FA5',
+  },
+};
 
+// Símbolo 0 = fallo / error / rechazo
+// Símbolo 1 = éxito / autorización / avance
 export const TRANSITIONS = {
-    q0: { 0: 'q0', 1: 'q1' },
-    q1: { 0: 'q0', 1: 'q2' },
-    q2: { 0: 'q4', 1: 'q3' },
-    q3: { 0: 'q2', 1: 'q5' },
-    q4: { 0: null, 1: 'q0' },
-    q5: { 0: null, 1: 'q0' },
-}
+  q0: { 0: 'q0', 1: 'q1' },   // bloqueado → espera NFC (patrón ok)
+  q1: { 0: 'q0', 1: 'q2' },   // espera NFC → acceso concedido o bloqueado
+  q2: { 0: 'q4', 1: 'q3' },   // concedido → proceso activo o error
+  q3: { 0: 'q4', 1: 'q5' },   // proceso → completado o error
+  q4: { 0: null, 1: 'q0' },   // error → bloqueado (requiere reset)
+  q5: { 0: null, 1: 'q6' },   // completado → espera NFC nuevo ciclo
+  q6: { 0: 'q0', 1: 'q2' },   // espera NFC nuevo ciclo → acceso o bloqueado
+};
 
-// FIX BUG 1: El parámetro se llamaba "Symbol" (mayúscula) pero dentro
-// de la función se usaba "symbol" (minúscula) → siempre retornaba null
-// y el autómata nunca avanzaba de estado. Ahora ambos son minúscula.
+// FIX: parámetro y uso ambos en minúscula — antes Symbol/symbol causaba que
+// siempre retornara null y el autómata nunca avanzara de estado.
 export function transition(currentState, symbol) {
-    const stateTransitions = TRANSITIONS[currentState];
-    if (!stateTransitions) return null;
-    return stateTransitions[symbol] ?? null;
+  const stateTransitions = TRANSITIONS[currentState];
+  if (!stateTransitions) return null;
+  return stateTransitions[symbol] ?? null;
 }
 
-//estado inicial del autómata 
 export const INITIAL_STATE = 'q0';
 
-//ESTADO DE ACEPTACIÓN 
-//Se hace con un array porque podrían haber más de uno en otros autómatas 
-export const ACCEPT_STATES = ['q2'];
+// q2 = autenticado listo, q5 = ciclo terminado
+export const ACCEPT_STATES = ['q2', 'q5'];
 
-//Esta es la función que dice si el estado actual es el de aceptación 
 export function isAccepted(state) {
-    return ACCEPT_STATES.includes(state);
+  return ACCEPT_STATES.includes(state);
 }
