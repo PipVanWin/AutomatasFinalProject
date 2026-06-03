@@ -1,16 +1,7 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
-  View,
-  Text,
-  ScrollView,
-  KeyboardAvoidingView,
-  Platform,
-  StyleSheet,
-  SafeAreaView,
-  TextInput,
-  TouchableOpacity,
-  Alert,
-  StatusBar,
+  View, Text, ScrollView, KeyboardAvoidingView, Platform,
+  StyleSheet, SafeAreaView, TextInput, TouchableOpacity, Alert, StatusBar,
 } from 'react-native';
 
 import AutomataDiagram from './AutomataDiagram';
@@ -20,18 +11,73 @@ import { transition, INITIAL_STATE, STATE_INFO, isAccepted } from '../logic/auto
 import { APP_MESSAGES, ESP_MESSAGES } from '../constants/message';
 import wsService from '../services/websocket';
 
-export default function MainScreen({ patternAuthenticated = false, onSessionEnd, initialIp }) {
+// ── Firebase ──────────────────────────────────────────────────────────────────
+import {
+  startSession,
+  logAccessAttempt,
+  logStateTransition,
+} from '../services/firebaseLogger';
 
-  const [currentState, setCurrentState] = useState(INITIAL_STATE);
-  const [history, setHistory]           = useState([]);
+// Mapa de estados del autómata a descripciones legibles para los reportes
+const STATE_EVENTS = {
+  q0: 'Sistema bloqueado — esperando autenticación',
+  q1: 'Patrón correcto — esperando tarjeta NFC',
+  q2: 'Autenticación completa — sistema listo para recibir objeto',
+  q3: 'Objeto detectado — proceso de curado UV activo',
+  q4: 'Error de sesión — se requiere reinicio',
+  q5: 'Ciclo de curado completado',
+  q6: 'Listo para nuevo ciclo — esperando tarjeta NFC',
+};
+
+// Mapa de mensajes ESP32 a descripciones de sensor para los logs
+const SENSOR_DESCRIPTIONS = {
+  [ESP_MESSAGES.OBJECT_DETECTED]: 'Sensor ultrasónico: objeto a menos de 10 cm',
+  [ESP_MESSAGES.OBJECT_ENTERED]:  'Banda transportadora: objeto en cámara UV',
+  [ESP_MESSAGES.LED_DONE]:        'Temporizador UV: 3 minutos completados',
+  [ESP_MESSAGES.FAN_DONE]:        'Temporizador ventilación: enfriamiento completado',
+  [ESP_MESSAGES.OBJECT_EXTRACTED]:'Banda transportadora: objeto expulsado',
+  [ESP_MESSAGES.NFC_OK]:          'Lector NFC RC522: tarjeta autorizada',
+  [ESP_MESSAGES.NFC_WRONG]:       'Lector NFC RC522: UID no autorizado',
+  [ESP_MESSAGES.NFC_FAIL]:        'Lector NFC RC522: 3 intentos fallidos — bloqueado',
+};
+
+export default function MainScreen({
+  patternAuthenticated = false,
+  onSessionEnd,
+  initialIp,
+  onOpenReports,
+  // Props de estado restaurado (persisten al volver desde Reportes)
+  restoredState,
+  restoredHistory,
+  restoredConnected,
+  restoredEspStatus,
+}) {
+
+  const [currentState, setCurrentState] = useState(restoredState || INITIAL_STATE);
+  const [history, setHistory]           = useState(restoredHistory || []);
   const [ip, setIp]                     = useState(initialIp || '192.168.1.100');
-  const [connected, setConnected]       = useState(false);
-  const [espStatus, setEspStatus]       = useState('Sin conexión');
+  const [connected, setConnected]       = useState(restoredConnected || false);
+  const [espStatus, setEspStatus]       = useState(restoredEspStatus || 'Sin conexión');
 
-  // Ref para leer el estado actual dentro de callbacks sin stale closure
-  const currentStateRef = useRef(INITIAL_STATE);
+  const currentStateRef   = useRef(restoredState || INITIAL_STATE);
+  // Guardamos el último evento NFC para combinar patrón + NFC en un solo log de acceso
+  const lastPatternResult = useRef(patternAuthenticated ? 'Exitoso' : 'Fallido');
 
-  // ─── Listeners WebSocket ────────────────────────────────────────────────────
+  // ── Iniciar sesión Firebase al montar ────────────────────────────────────────
+  useEffect(() => {
+    // Solo iniciamos una nueva sesión Firebase si es un arranque fresco (no restaurado desde Reportes)
+    if (!restoredState) {
+      startSession('usuario_nfc');
+      logStateTransition({
+        fromState:  'INICIO',
+        toState:    'q0',
+        event:      'Aplicación iniciada',
+        sensorData: null,
+      });
+    }
+  }, []);
+
+  // ── Listeners WebSocket ──────────────────────────────────────────────────────
   useEffect(() => {
     const onConnection = ({ status }) => {
       const isConn = status === 'connected';
@@ -40,16 +86,11 @@ export default function MainScreen({ patternAuthenticated = false, onSessionEnd,
       if (isConn) {
         setEspStatus('ESP32 conectado ✓');
         const state = currentStateRef.current;
-
         if (state === INITIAL_STATE && patternAuthenticated) {
-          // Primera conexión: patrón ya validado en LoginScreen → q0 → q1
           setTimeout(() => handleInput(1), 300);
         } else if (state === 'q1' || state === 'q6') {
-          // Reconexión mientras esperaba NFC (primer acceso o nuevo ciclo)
-          // Re-enviar AUTH_OK para que el ESP32 vuelva a esperar tarjeta
           setTimeout(() => wsService.send(APP_MESSAGES.AUTH_OK), 300);
         }
-        // q2 en adelante: sesión activa, no hacemos nada automático
       } else {
         setEspStatus('Desconectado — reconectando...');
       }
@@ -62,56 +103,108 @@ export default function MainScreen({ patternAuthenticated = false, onSessionEnd,
           setEspStatus('ESP32 listo');
           break;
 
-        // ── NFC ──────────────────────────────────────────────────────────────
+        // ── NFC ────────────────────────────────────────────────────────────────
         case ESP_MESSAGES.NFC_OK: {
           const state = currentStateRef.current;
           setEspStatus('Tarjeta NFC autorizada ✓');
-          if (state === 'q1' || state === 'q6') {
-            handleInput(1);  // q1→q2 (primer acceso) o q6→q2 (nuevo ciclo)
-          }
+
+          // ▶ LOG ACCESO: patrón OK + NFC OK → Aceptado
+          logAccessAttempt({
+            patternResult: lastPatternResult.current,
+            nfcResult:     'Exitoso',
+            finalState:    'Aceptado',
+            automataState: state,
+            sensorData:    SENSOR_DESCRIPTIONS[ESP_MESSAGES.NFC_OK],
+          });
+
+          if (state === 'q1' || state === 'q6') handleInput(1);
           break;
         }
+
         case ESP_MESSAGES.NFC_WRONG:
           setEspStatus('Tarjeta NFC inválida ✗');
-          handleInput(0);
-          break;
-        case ESP_MESSAGES.NFC_FAIL:
-          setEspStatus('Bloqueado: 3 fallos NFC');
+
+          // ▶ LOG ACCESO: patrón OK + NFC incorrecto → Denegado (intento)
+          logAccessAttempt({
+            patternResult: lastPatternResult.current,
+            nfcResult:     'Fallido',
+            finalState:    'Denegado',
+            automataState: currentStateRef.current,
+            sensorData:    SENSOR_DESCRIPTIONS[ESP_MESSAGES.NFC_WRONG],
+          });
+
           handleInput(0);
           break;
 
-        // ── Proceso ──────────────────────────────────────────────────────────
+        case ESP_MESSAGES.NFC_FAIL:
+          setEspStatus('Bloqueado: 3 fallos NFC');
+
+          // ▶ LOG ACCESO: bloqueado por 3 intentos
+          logAccessAttempt({
+            patternResult: lastPatternResult.current,
+            nfcResult:     'Bloqueado (3 fallos)',
+            finalState:    'Denegado',
+            automataState: currentStateRef.current,
+            sensorData:    SENSOR_DESCRIPTIONS[ESP_MESSAGES.NFC_FAIL],
+          });
+
+          handleInput(0);
+          break;
+
+        // ── Proceso ────────────────────────────────────────────────────────────
         case ESP_MESSAGES.OBJECT_DETECTED:
           setEspStatus('Objeto detectado — iniciando proceso');
-          // q2 → q3: objeto detectado, arranca el ciclo
           if (currentStateRef.current === 'q2') handleInput(1);
           break;
 
         case ESP_MESSAGES.OBJECT_ENTERED:
           setEspStatus('Objeto dentro de la cámara UV');
+          // Log informativo de sensor, sin cambio de estado en el autómata de la app
+          logStateTransition({
+            fromState:  currentStateRef.current,
+            toState:    currentStateRef.current,
+            event:      'Objeto entró a la cámara UV',
+            sensorData: SENSOR_DESCRIPTIONS[ESP_MESSAGES.OBJECT_ENTERED],
+          });
           break;
 
         case ESP_MESSAGES.LED_DONE:
           setEspStatus('Curado UV completado');
+          logStateTransition({
+            fromState:  currentStateRef.current,
+            toState:    currentStateRef.current,
+            event:      'Curado UV completado (3 min)',
+            sensorData: SENSOR_DESCRIPTIONS[ESP_MESSAGES.LED_DONE],
+          });
           break;
 
         case ESP_MESSAGES.FAN_DONE:
           setEspStatus('Enfriamiento completado');
+          logStateTransition({
+            fromState:  currentStateRef.current,
+            toState:    currentStateRef.current,
+            event:      'Ventilación completada (3 min)',
+            sensorData: SENSOR_DESCRIPTIONS[ESP_MESSAGES.FAN_DONE],
+          });
           break;
 
         case ESP_MESSAGES.OBJECT_EXTRACTED:
-          // q3 → q5 (ciclo terminado) → esperar 2s → q6 (esperar NFC nuevo ciclo)
           setEspStatus('Objeto extraído — ciclo terminado ✓');
           if (currentStateRef.current === 'q3') {
             handleInput(1);  // q3 → q5
-            setTimeout(() => {
-              handleInput(1);  // q5 → q6 (listo para nuevo ciclo con tarjeta)
-            }, 2000);
+            setTimeout(() => handleInput(1), 2000);  // q5 → q6
           }
           break;
 
         case ESP_MESSAGES.HARDWARE_ERROR:
           setEspStatus('Error de hardware ⚠');
+          logStateTransition({
+            fromState:    currentStateRef.current,
+            toState:      'q4',
+            event:        'Error de hardware detectado',
+            alertType:    'ERROR',
+            alertMessage: 'El ESP32 reportó un error de hardware',
+          });
           handleInput(0);
           break;
 
@@ -123,6 +216,13 @@ export default function MainScreen({ patternAuthenticated = false, onSessionEnd,
     const onError = () => {
       setEspStatus('Error de conexión ⚠');
       setConnected(false);
+      logStateTransition({
+        fromState:    currentStateRef.current,
+        toState:      currentStateRef.current,
+        event:        'Error de conexión WebSocket',
+        alertType:    'WARNING',
+        alertMessage: 'Se perdió la conexión con el ESP32',
+      });
     };
 
     wsService.on('connection', onConnection);
@@ -136,51 +236,66 @@ export default function MainScreen({ patternAuthenticated = false, onSessionEnd,
     };
   }, []);
 
-  // ─── Autómata ───────────────────────────────────────────────────────────────
+  // ── Autómata + Log de transición ─────────────────────────────────────────────
   const handleInput = useCallback((symbol) => {
     setCurrentState(prev => {
       const next = transition(prev, symbol);
       if (next === null) {
-        Alert.alert(
-          'Transición no definida',
-          `No existe transición desde ${prev} con símbolo ${symbol} (Ø)`
-        );
+        Alert.alert('Transición no definida', `No existe transición desde ${prev} con símbolo ${symbol}`);
         return prev;
       }
+
       currentStateRef.current = next;
+
       const entry = {
-        from: prev,
+        from:      prev,
         symbol,
-        to: next,
+        to:        next,
         timestamp: new Date().toLocaleTimeString(),
       };
       setHistory(h => [entry, ...h]);
+
+      // ▶ LOG TRANSICIÓN en Firestore
+      logStateTransition({
+        fromState:  prev,
+        toState:    next,
+        event:      STATE_EVENTS[next] || `Transición ${prev} → ${next}`,
+        sensorData: null,
+        alertType:  next === 'q4' ? 'ERROR' : null,
+        alertMessage: next === 'q4' ? 'El sistema entró en estado de error' : null,
+      });
+
       notifyESP32(next);
       return next;
     });
   }, []);
 
-  // Qué le avisamos al ESP32 según el estado nuevo del autómata
   const notifyESP32 = (state) => {
     switch (state) {
-      case 'q1': wsService.send(APP_MESSAGES.AUTH_OK);         break; // patrón ok → ESP espera NFC
-      case 'q2': wsService.send(APP_MESSAGES.AUTH_OK);         break; // acceso concedido → ESP acepta objetos
-      case 'q3': wsService.send(APP_MESSAGES.OPERATION_START); break; // proceso activo
-      case 'q4': wsService.send(APP_MESSAGES.SESSION_ERROR);   break; // error
-      case 'q5': break;                                                // transitorio, no enviamos nada
-      case 'q6': wsService.send(APP_MESSAGES.AUTH_OK);         break; // nuevo ciclo → ESP espera NFC
-      case 'q0': wsService.send(APP_MESSAGES.AUTH_FAIL);       break; // bloqueado
+      case 'q1': wsService.send(APP_MESSAGES.AUTH_OK);         break;
+      case 'q2': wsService.send(APP_MESSAGES.AUTH_OK);         break;
+      case 'q3': wsService.send(APP_MESSAGES.OPERATION_START); break;
+      case 'q4': wsService.send(APP_MESSAGES.SESSION_ERROR);   break;
+      case 'q6': wsService.send(APP_MESSAGES.AUTH_OK);         break;
+      case 'q0': wsService.send(APP_MESSAGES.AUTH_FAIL);       break;
     }
   };
 
   const handleReset = () => {
+    logStateTransition({
+      fromState:  currentStateRef.current,
+      toState:    INITIAL_STATE,
+      event:      'Reset manual del sistema',
+      alertType:  'INFO',
+      alertMessage: 'El operador reinició el autómata manualmente',
+    });
     currentStateRef.current = INITIAL_STATE;
     setCurrentState(INITIAL_STATE);
     setHistory([]);
     wsService.send(APP_MESSAGES.AUTH_FAIL);
   };
 
-  // ─── Conexión ───────────────────────────────────────────────────────────────
+  // ── Conexión ──────────────────────────────────────────────────────────────────
   const handleConnect = () => {
     if (!ip.trim()) { Alert.alert('Error', 'Ingresa la IP del ESP32'); return; }
     setEspStatus('Conectando...');
@@ -188,40 +303,53 @@ export default function MainScreen({ patternAuthenticated = false, onSessionEnd,
   };
 
   const handleDisconnect = () => {
+    logStateTransition({
+      fromState:   currentStateRef.current,
+      toState:     'SESION_CERRADA',
+      event:       'Sesión cerrada por el operador',
+      alertType:   'INFO',
+      alertMessage: 'El operador cerró la sesión manualmente',
+    });
     wsService.disconnect();
     setConnected(false);
     setEspStatus('Desconectado');
-    // Regresa al login conservando la IP para no escribirla de nuevo
     if (onSessionEnd) onSessionEnd(ip);
   };
 
-  // ─── Render ─────────────────────────────────────────────────────────────────
+  // ── Render ─────────────────────────────────────────────────────────────────────
   const stateInfo = STATE_INFO[currentState];
 
   return (
     <SafeAreaView style={styles.safe}>
       <StatusBar barStyle="dark-content" backgroundColor="#F2F2F7" />
-
-      {/* KeyboardAvoidingView sube la pantalla cuando aparece el teclado,
-          para que el input de IP nunca quede tapado */}
       <KeyboardAvoidingView
         style={styles.flex}
         behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
         keyboardVerticalOffset={Platform.OS === 'ios' ? 0 : 24}
       >
-        <ScrollView
-          style={styles.scroll}
-          contentContainerStyle={styles.content}
-          showsVerticalScrollIndicator={false}
-          keyboardShouldPersistTaps="handled"
-        >
+        <ScrollView style={styles.scroll} contentContainerStyle={styles.content}
+          showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled">
 
           <View style={styles.header}>
             <Text style={styles.headerTitle}>Cámara Térmica</Text>
             <Text style={styles.headerSub}>Autómata de autenticación</Text>
           </View>
 
-          {/* Estado actual */}
+          {/* Botón Ver Reportes — justo después del header */}
+          <TouchableOpacity
+            style={styles.reportsBtn}
+            onPress={() => onOpenReports && onOpenReports({
+              currentState,
+              history,
+              connected,
+              espStatus,
+              ip,
+            })}
+            activeOpacity={0.8}
+          >
+            <Text style={styles.reportsBtnText}>Ver Reportes</Text>
+          </TouchableOpacity>
+
           <View style={[styles.card, styles.statusCard]}>
             <View style={[styles.stateBadge, { backgroundColor: stateInfo.color + '22' }]}>
               <Text style={[styles.stateBadgeText, { color: stateInfo.color }]}>{currentState}</Text>
@@ -235,7 +363,6 @@ export default function MainScreen({ patternAuthenticated = false, onSessionEnd,
             )}
           </View>
 
-          {/* Banner visible cuando espera NFC para nuevo ciclo */}
           {currentState === 'q6' && (
             <View style={styles.nfcBanner}>
               <Text style={styles.nfcBannerIcon}>📡</Text>
@@ -246,39 +373,25 @@ export default function MainScreen({ patternAuthenticated = false, onSessionEnd,
             </View>
           )}
 
-          {/* Diagrama */}
           <View style={styles.card}>
             <Text style={styles.cardTitle}>Diagrama de transición</Text>
             <AutomataDiagram currentState={currentState} />
           </View>
 
-          <ControlPanel
-            currentState={currentState}
-            onInput={handleInput}
-            onReset={handleReset}
-            disabled={false}
-          />
+          <ControlPanel currentState={currentState} onInput={handleInput}
+            onReset={handleReset} disabled={false} />
 
-          {/* Conexión ESP32 */}
           <View style={styles.card}>
             <Text style={styles.cardTitle}>Conexión ESP32</Text>
             <View style={styles.connStatus}>
               <View style={[styles.connDot, { backgroundColor: connected ? '#1D9E75' : '#CCCCCC' }]} />
               <Text style={styles.connStatusText}>{espStatus}</Text>
             </View>
-
             {!connected ? (
               <View style={styles.connRow}>
-                <TextInput
-                  style={styles.ipInput}
-                  value={ip}
-                  onChangeText={setIp}
-                  placeholder="192.168.1.100"
-                  keyboardType="decimal-pad"
-                  placeholderTextColor="#AAA"
-                  returnKeyType="done"
-                  onSubmitEditing={handleConnect}
-                />
+                <TextInput style={styles.ipInput} value={ip} onChangeText={setIp}
+                  placeholder="192.168.1.100" keyboardType="decimal-pad"
+                  placeholderTextColor="#AAA" returnKeyType="done" onSubmitEditing={handleConnect} />
                 <TouchableOpacity style={styles.connBtn} onPress={handleConnect} activeOpacity={0.8}>
                   <Text style={styles.connBtnText}>Conectar</Text>
                 </TouchableOpacity>
@@ -292,7 +405,6 @@ export default function MainScreen({ patternAuthenticated = false, onSessionEnd,
 
           <HistoryLog history={history} />
           <View style={{ height: 32 }} />
-
         </ScrollView>
       </KeyboardAvoidingView>
     </SafeAreaView>
@@ -330,4 +442,6 @@ const styles = StyleSheet.create({
   connBtnText:    { color: '#FFF', fontSize: 13, fontWeight: '600' },
   disconnBtn:     { borderWidth: 1, borderColor: '#E24B4A', borderRadius: 10, paddingVertical: 10, alignItems: 'center' },
   disconnBtnText: { color: '#E24B4A', fontSize: 13, fontWeight: '600' },
+  reportsBtn:     { backgroundColor: '#185FA5', borderRadius: 10, paddingVertical: 10, alignItems: 'center' },
+  reportsBtnText: { color: '#FFF', fontSize: 13, fontWeight: '600' },
 });
